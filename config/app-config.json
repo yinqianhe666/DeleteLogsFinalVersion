@@ -1,0 +1,35 @@
+{
+  "ftpConnection" : {
+    "host" : "192.168.64.240",
+    "port" : 6001,
+    "username" : "root",
+    "password" : "hhrhl123@",
+    "connectTimeout" : 10,
+    "dataTimeout" : 30,
+    "retryAttempts" : 3,
+    "retryDelay" : 1
+  },
+  "deletionTargets" : {
+    "clearDirectories" : [ {
+      "path" : "/app/compact",
+      "keepStructure" : false
+    }, {
+      "path" : "/app/COMTRADE",
+      "keepStructure" : false
+    }, {
+      "path" : "/app/COMTRADE_CN",
+      "keepStructure" : false
+    }, {
+      "path" : "/app/COMTRADE_FHZ",
+      "keepStructure" : false
+    }, {
+      "path" : "/app/HISTORY",
+      "keepStructure" : false
+    }, {
+      "path" : "/app/data/data",
+      "keepStructure" : false
+    } ],
+    "deleteFiles" : [ "/app/data/log_err.txt", "/app/data/log_lnk_event.txt", "/app/data/log_printf.txt", "/app/data/log_soe.txt", "/app/data/log_yx.txt", "/app/data/log_operate.txt" ],
+    "skipNonExistent" : true
+  }
+}
