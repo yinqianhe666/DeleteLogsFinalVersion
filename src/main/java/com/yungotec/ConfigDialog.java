@@ -598,8 +598,8 @@ public class ConfigDialog extends JDialog {
         // FTP连接默认配置
         txtHost.setText("192.168.64.240");
         spinPort.setValue(6001);
-        txtUsername.setText("root");
-        txtPassword.setText("hhrhl123@");
+        txtUsername.setText("REDACTED_FTP_USERNAME");
+        txtPassword.setText("REDACTED_FTP_PASSWORD");
         spinConnectTimeout.setValue(10);
         spinDataTimeout.setValue(30);
         spinRetryAttempts.setValue(3);
@@ -892,7 +892,7 @@ public class ConfigDialog extends JDialog {
             if (!ftpNode.isMissingNode()) {
                 txtHost.setText(ftpNode.path("host").asText("192.168.64.240"));
                 spinPort.setValue(ftpNode.path("port").asInt(6001));
-                txtUsername.setText(ftpNode.path("username").asText("root"));
+                txtUsername.setText(ftpNode.path("username").asText("REDACTED_FTP_USERNAME"));
                 txtPassword.setText(ftpNode.path("password").asText(""));
                 spinConnectTimeout.setValue(ftpNode.path("connectTimeout").asInt(10));
                 spinDataTimeout.setValue(ftpNode.path("dataTimeout").asInt(30));

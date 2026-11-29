@@ -201,8 +201,8 @@ public class FTPDiagnosticTool {
         // 使用配置中的参数
         String host = "192.168.64.240";
         int port = 6001;
-        String username = "root";
-        String password = "hhrhl123@";
+        String username = "REDACTED_FTP_USERNAME";
+        String password = "REDACTED_FTP_PASSWORD";
         String path = "/app/data/data/log_yx.txt";
         
         // 先诊断路径

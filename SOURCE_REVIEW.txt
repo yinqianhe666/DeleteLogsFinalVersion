@@ -1,0 +1,28 @@
+Current EXE source snapshot for review
+
+This branch captures the complete current project used for the 2026-11-29
+A35 correction EXE. No additional compatibility or business changes were made
+while preparing this upload. The user reports that real-device A35 response
+parsing still fails; this snapshot is supplied for independent review.
+
+Packaged application JAR SHA-256:
+5D6238310FA37DCC808C8B2BB7095D2C6D3F825498C08662ACE17C2A4AF51C56
+The JAR is not uploaded. Previous local loopback test result: 53 passed.
+Those synthetic tests are not evidence of real-device success.
+
+Only authentication string literals in the following exported copies are
+replaced with REDACTED_FTP_USERNAME / REDACTED_FTP_PASSWORD:
+config/app-config.json
+src/main/java/com/yungotec/ConfigDialog.java
+src/main/java/com/yungotec/ConfigManager.java
+src/main/java/com/yungotec/FtpConnectionManager.java
+src/main/java/com/yungotec/FTPDiagnosticTool.java
+The original local source, external configuration and EXE are unchanged.
+All remaining source content is the current local content, with normal Git
+line-ending normalization. FTP parsing, connection recovery, sequential deletion,
+verification, UI, test code, Maven setup, icons and packaging script are included.
+
+EXE/JAR/CLASS/build output/runtime/logs/IDE state are excluded.
+Maven compilation/tests require a Java 17+ JDK: mvn test
+The Windows packaging script additionally expects a local jre/ directory, which
+is intentionally excluded from source control.

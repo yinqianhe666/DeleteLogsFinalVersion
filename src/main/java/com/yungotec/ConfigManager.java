@@ -193,8 +193,8 @@ public class ConfigManager {
                       "ftpConnection": {
                         "host": "192.168.64.240",
                         "port": 6001,
-                        "username": "root",
-                        "password": "hhrhl123@",
+                        "username": "REDACTED_FTP_USERNAME",
+                        "password": "REDACTED_FTP_PASSWORD",
                         "connectTimeout": 10,
                         "dataTimeout": 30,
                         "retryAttempts": 3,

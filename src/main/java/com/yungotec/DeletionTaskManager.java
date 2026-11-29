@@ -1,705 +1,341 @@
 package com.yungotec;
 
-import org.apache.commons.net.ftp.FTPClient;
-import org.apache.commons.net.ftp.FTPFile;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.List;
-import java.util.ArrayList;
-import java.io.IOException;
+import java.util.function.BooleanSupplier;
 
-/**
- * 删除任务管理器
- * 负责管理多个删除任务的并发执行
- */
+/** 在同一个后台线程和 FTP 控制会话中，依次执行一批删除任务。 */
 public class DeletionTaskManager {
     private static final Logger logger = LogManager.getLogger(DeletionTaskManager.class);
-    
-    // 配置数据
-    private ConfigManager.AppConfig config;
-    
-    // 要删除的目录配置（默认值，将被配置覆盖）
-    private static final String[] CLEAR_DIRECTORIES = {
-        "/app/compact",
-        "/app/COMTRADE", 
-        "/app/COMTRADE_CN",
-        "/app/COMTRADE_FHZ",
-        "/app/HISTORY",
-        "/app/data/data"
-    };
-    private static final String LOG_FILES_DIRECTORY = "/app/data";
-    
     private final FtpConnectionManager connectionManager;
     private final ExecutorService executorService;
-    private final AtomicBoolean isRunning;
-    private final AtomicBoolean connectionFailed;
-    private final AtomicInteger completedTasks;
-    private final AtomicInteger totalTasks;
-    private final List<Future<?>> runningTasks;
+    private final AtomicBoolean isRunning = new AtomicBoolean();
+    private final AtomicBoolean shutdownRequested = new AtomicBoolean();
+    private final AtomicInteger completedTasks = new AtomicInteger();
+    private final AtomicInteger totalTasks = new AtomicInteger();
     private final Object lock = new Object();
-    
-    // 进度回调接口
+    private ConfigManager.AppConfig config;
+    private volatile ProgressCallback progressCallback;
+    private volatile FtpFileDeleter activeDeleter;
+    private volatile Thread workerThread;
+    private volatile BatchResult lastResult;
+
     public interface ProgressCallback {
         void onTaskStarted(String taskName);
         void onTaskCompleted(String taskName, boolean success);
         void onFileDeleted(String filePath);
         void onDirectoryDeleted(String dirPath);
-        void onFileSkipped(String path, String reason);  // 新增：文件或目录跳过
+        void onFileSkipped(String path, String reason);
         void onError(String taskName, String error);
         void onProgressUpdate(int completed, int total, long filesDeleted, long dirsDeleted);
         void onAllTasksCompleted();
         void onConnectionLost();
+        default void onBatchCompleted(BatchResult result) { onAllTasksCompleted(); }
     }
-    
-    private ProgressCallback progressCallback;
-    
+
+    /** completedTasks 包含成功和失败的已结束任务；未执行任务单独计数。 */
+    public static final class BatchResult {
+        private final int totalTasks;
+        private final int completedTasks;
+        private final int failedTasks;
+        private final long filesDeleted;
+        private final long dirsDeleted;
+        private final Map<String, String> failures;
+        private final boolean connectionFailed;
+        private final boolean cancelled;
+
+        private BatchResult(int totalTasks, int completedTasks, int failedTasks,
+                            long filesDeleted, long dirsDeleted, Map<String, String> failures,
+                            boolean connectionFailed, boolean cancelled) {
+            this.totalTasks = totalTasks;
+            this.completedTasks = completedTasks;
+            this.failedTasks = failedTasks;
+            this.filesDeleted = filesDeleted;
+            this.dirsDeleted = dirsDeleted;
+            this.failures = Collections.unmodifiableMap(new LinkedHashMap<>(failures));
+            this.connectionFailed = connectionFailed;
+            this.cancelled = cancelled;
+        }
+        public int getTotalTasks() { return totalTasks; }
+        public int getCompletedTasks() { return completedTasks; }
+        public int getFailedTasks() { return failedTasks; }
+        public int getUncompletedTasks() { return totalTasks - completedTasks; }
+        public long getFilesDeleted() { return filesDeleted; }
+        public long getDirsDeleted() { return dirsDeleted; }
+        public Map<String, String> getFailures() { return failures; }
+        public boolean isConnectionFailed() { return connectionFailed; }
+        public boolean isCancelled() { return cancelled; }
+        public boolean isSuccess() {
+            return !cancelled && !connectionFailed && failedTasks == 0
+                    && getUncompletedTasks() == 0 && failures.isEmpty();
+        }
+    }
+
     public DeletionTaskManager(FtpConnectionManager connectionManager) {
         this.connectionManager = connectionManager;
-        this.executorService = Executors.newFixedThreadPool(7, r -> {
-            Thread t = new Thread(r, "DeletionTask-" + System.currentTimeMillis());
-            t.setDaemon(true);
-            return t;
+        this.executorService = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "DeletionTask");
+            thread.setDaemon(true);
+            return thread;
         });
-        this.isRunning = new AtomicBoolean(false);
-        this.connectionFailed = new AtomicBoolean(false);
-        this.completedTasks = new AtomicInteger(0);
-        this.totalTasks = new AtomicInteger(0);
-        this.runningTasks = new ArrayList<>();
     }
-    
-    /**
-     * 设置进度回调
-     * @param callback 进度回调接口
-     */
-    public void setProgressCallback(ProgressCallback callback) {
-        this.progressCallback = callback;
-    }
-    
-    /**
-     * 设置配置
-     */
+
+    public void setProgressCallback(ProgressCallback callback) { progressCallback = callback; }
+
     public void setConfig(ConfigManager.AppConfig config) {
-        this.config = config;
-    }
-    
-    /**
-     * 开始删除任务
-     * @return 是否成功启动
-     */
-    public boolean startDeletion() {
         synchronized (lock) {
             if (isRunning.get()) {
-                logger.warn("删除任务已在运行中");
-                return false;
+                throw new IllegalStateException("删除任务正在执行，不能更换批次配置");
             }
-            
-            // 检查FTP连接
-            if (!connectionManager.isConnected()) {
-                logger.info("FTP连接已断开，尝试重新连接...");
-                if (!connectionManager.reconnect()) {
-                    logger.error("无法重新连接FTP服务器");
-                    if (progressCallback != null) {
-                        progressCallback.onConnectionLost();
-                    }
-                    return false;
-                }
-            }
-            
-            // 检查配置
-            if (config == null) {
-                logger.error("没有设置配置，无法启动任务");
-                return false;
-            }
-            
-            // 检查是否有任务要执行
-            boolean hasTasks = !config.deletionTargets.clearDirectories.isEmpty() || 
-                               !config.deletionTargets.deleteFiles.isEmpty();
-            
-            if (!hasTasks) {
-                logger.info("没有配置删除任务，无需执行");
-                if (progressCallback != null) {
-                    progressCallback.onAllTasksCompleted();
-                }
-                return false;
-            }
-            
-            logger.info("开始执行删除任务");
-            isRunning.set(true);
-            connectionFailed.set(false);
-            completedTasks.set(0);
-            
-            // 计算总任务数
-            int taskCount = config.deletionTargets.clearDirectories.size();
-            if (!config.deletionTargets.deleteFiles.isEmpty()) {
-                taskCount++; // 所有文件作为一个任务
-            }
-            totalTasks.set(taskCount);
-            
-            // 清空之前的任务列表
-            runningTasks.clear();
-            
-            // 提交清空目录任务 - 每个目录一个线程
-            for (ConfigManager.AppConfig.DirectoryConfig dir : config.deletionTargets.clearDirectories) {
-                Future<?> future = executorService.submit(
-                    new ClearDirectoryTask(dir.path, dir.keepStructure));
-                runningTasks.add(future);
-            }
-            
-            // 提交删除文件任务 - 所有文件在一个线程中处理
-            if (!config.deletionTargets.deleteFiles.isEmpty()) {
-                Future<?> future = executorService.submit(
-                    new DeleteSpecificFilesTask(config.deletionTargets.deleteFiles));
-                runningTasks.add(future);
-            }
-            
-            // 启动监控线程
-            executorService.submit(new TaskMonitor());
-            
-            return true;
+            this.config = config;
         }
     }
-    
-    
-    /**
-     * 检查是否有任务在运行
-     * @return 是否有任务在运行
-     */
-    public boolean isRunning() {
-        return isRunning.get();
-    }
-    
-    /**
-     * 处理连接失败，停止所有任务
-     */
-    private void handleConnectionFailure() {
+
+    /** 只提交批次；连接、遍历、删除和断开均由后台工作线程处理。 */
+    public boolean startDeletion() {
         synchronized (lock) {
-            if (connectionFailed.compareAndSet(false, true)) {
-                logger.error("检测到连接失败，停止所有任务");
+            if (isRunning.get() || shutdownRequested.get() || config == null
+                    || config.ftpConnection == null || config.deletionTargets == null) {
+                return false;
+            }
+            int taskCount = config.deletionTargets.clearDirectories.size()
+                    + (config.deletionTargets.deleteFiles.isEmpty() ? 0 : 1);
+            if (taskCount == 0) { return false; }
+            ConfigManager.AppConfig batchConfig = config;
+            ProgressCallback callback = progressCallback;
+            completedTasks.set(0);
+            totalTasks.set(taskCount);
+            lastResult = null;
+            isRunning.set(true);
+            try {
+                executorService.execute(() -> runBatch(batchConfig, callback));
+                return true;
+            } catch (RejectedExecutionException e) {
                 isRunning.set(false);
-                
-                // 取消所有运行中的任务
-                for (Future<?> task : runningTasks) {
-                    if (!task.isDone()) {
-                        task.cancel(true);
-                    }
-                }
-                runningTasks.clear();
-                
-                // 通知UI连接失败
-                if (progressCallback != null) {
-                    progressCallback.onConnectionLost();
-                }
+                return false;
             }
         }
     }
-    
-    /**
-     * 获取任务进度
-     * @return 进度百分比 (0-100)
-     */
-    public int getProgress() {
-        if (totalTasks.get() == 0) {
-            return 0;
-        }
-        return (int) ((completedTasks.get() * 100.0) / totalTasks.get());
-    }
-    
-    /**
-     * 关闭任务管理器
-     */
-    public void shutdown() {
-        executorService.shutdown();
+
+    private void runBatch(ConfigManager.AppConfig batchConfig, ProgressCallback callback) {
+        workerThread = Thread.currentThread();
+        FtpFileDeleter deleter = null;
+        Map<String, String> failures = new LinkedHashMap<>();
+        Set<String> unfinishedTargets = configuredTargets(batchConfig);
+        Set<String> unverifiedTargets = new LinkedHashSet<>(unfinishedTargets);
+        int failedTasks = 0;
+        boolean connectionFailed = false;
         try {
-            if (!executorService.awaitTermination(5, TimeUnit.SECONDS)) {
-                executorService.shutdownNow();
+            if (shouldStop()) { return; }
+            ConfigManager.AppConfig.FtpConfig ftp = batchConfig.ftpConnection;
+            connectionManager.updateConfig(ftp.host, ftp.port, ftp.username, ftp.password,
+                    ftp.connectTimeout * 1000, ftp.dataTimeout * 1000,
+                    ftp.retryAttempts, ftp.retryDelay * 1000);
+            if (!connectionManager.connect()) {
+                connectionFailed = !shouldStop();
+                String reason = shouldStop() ? "批次已取消" : connectionManager.getLastError();
+                if (reason == null || reason.isBlank()) { reason = "无法连接FTP服务器"; }
+                failures.put("FTP连接", reason);
+                if (callback != null) { callback.onError("FTP连接", reason); }
+                if (connectionFailed && callback != null) { callback.onConnectionLost(); }
+                return;
             }
-        } catch (InterruptedException e) {
-            executorService.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
-    }
-    
-    /**
-     * 清空目录任务
-     */
-    private class ClearDirectoryTask implements Runnable {
-        private final String dirPath;
-        private final boolean keepStructure;
-        
-        public ClearDirectoryTask(String dirPath, boolean keepStructure) {
-            this.dirPath = dirPath;
-            this.keepStructure = keepStructure;
-        }
-        
-        @Override
-        public void run() {
-            if (progressCallback != null) {
-                progressCallback.onTaskStarted("清空目录: " + dirPath);
+            deleter = new FtpFileDeleter(connectionManager, batchConfig.deletionTargets.skipNonExistent);
+            activeDeleter = deleter;
+            installDeletionCallback(deleter, callback, unfinishedTargets);
+            FtpFileDeleter batchDeleter = deleter;
+            List<DeletionTask> tasks = new ArrayList<>();
+            for (ConfigManager.AppConfig.DirectoryConfig dir : batchConfig.deletionTargets.clearDirectories) {
+                tasks.add(new DeletionTask("清空目录: " + dir.path, Collections.singletonList(targetPath(dir.path)),
+                        () -> batchDeleter.clearDirectory(dir.path, dir.keepStructure)));
             }
-            
-            try {
-                // 检查是否已经连接失败
-                if (connectionFailed.get()) {
-                    return;
+            if (!batchConfig.deletionTargets.deleteFiles.isEmpty()) {
+                List<String> files = new ArrayList<>(batchConfig.deletionTargets.deleteFiles);
+                List<String> targets = new ArrayList<>();
+                for (String path : files) { targets.add(targetPath(path)); }
+                tasks.add(new DeletionTask("删除指定文件 (" + files.size() + "个)", targets,
+                        () -> batchDeleter.deleteSpecifiedFiles(files)));
+            }
+            // 旧代码中的 DeleteLogFilesTask 未被调度，不能在此新增隐式删除范围。
+            for (DeletionTask task : tasks) {
+                if (shouldStop()) { break; }
+                if (callback != null) { callback.onTaskStarted(task.name); }
+                boolean success;
+                try {
+                    success = task.action.getAsBoolean();
+                } catch (Exception e) {
+                    success = false;
+                    String reason = errorMessage(e);
+                    failures.put(task.name, reason);
+                    logger.error("删除任务失败: {}", task.name, e);
+                    if (callback != null) { callback.onError(task.name, reason); }
                 }
-                
-                // 为每个任务创建独立的FTP连接
-                FtpConnectionManager taskConnectionManager = new FtpConnectionManager();
-                // 设置连接参数（从配置中获取）
-                taskConnectionManager.updateConfig(
-                    config.ftpConnection.host,
-                    config.ftpConnection.port,
-                    config.ftpConnection.username,
-                    config.ftpConnection.password,
-                    config.ftpConnection.connectTimeout * 1000,  // 秒转毫秒
-                    config.ftpConnection.dataTimeout * 1000,     // 秒转毫秒
-                    config.ftpConnection.retryAttempts,
-                    config.ftpConnection.retryDelay * 1000       // 秒转毫秒
-                );
-                
-                if (!taskConnectionManager.connect()) {
-                    // 连接失败，立即停止所有任务
-                    handleConnectionFailure();
-                    return;
+                if (!success) {
+                    failedTasks++;
+                    failures.putIfAbsent(task.name, shouldStop() ? "任务已取消" : "任务未全部完成，请查看失败详情");
+                } else {
+                    unfinishedTargets.removeAll(task.targets);
+                    unverifiedTargets.removeAll(task.targets);
                 }
-                
-                FtpFileDeleter deleter = new FtpFileDeleter(taskConnectionManager.getFtpClient());
-                deleter.setProgressCallback(new FtpFileDeleter.DeletionProgressCallback() {
-                    @Override
-                    public void onFileDeleted(String filePath) {
-                        if (progressCallback != null) {
-                            progressCallback.onFileDeleted(filePath);
-                        }
-                    }
-                    
-                    @Override
-                    public void onDirectoryDeleted(String dirPath) {
-                        if (progressCallback != null) {
-                            progressCallback.onDirectoryDeleted(dirPath);
-                        }
-                    }
-                    
-                    @Override
-                    public void onError(String path, String error) {
-                        if (progressCallback != null) {
-                            progressCallback.onError("清空目录: " + dirPath, error);
-                        }
-                    }
-                    
-                    @Override
-                    public void onProgressUpdate(long filesDeleted, long dirsDeleted) {
-                        if (progressCallback != null) {
-                            progressCallback.onProgressUpdate(
-                                completedTasks.get(), 
-                                totalTasks.get(), 
-                                filesDeleted, 
-                                dirsDeleted
-                            );
-                        }
-                    }
-                });
-                
-                // 如果启用了skipNonExistent，先检查目录是否存在
-                if (config.deletionTargets.skipNonExistent) {
-                    try {
-                        FTPClient ftpClient = taskConnectionManager.getFtpClient();
-                        String currentDir = ftpClient.printWorkingDirectory();
-                        String absolutePath = dirPath.startsWith("/") ? dirPath : "/" + dirPath;
-                        
-                        if (!ftpClient.changeWorkingDirectory(absolutePath)) {
-                            logger.info("目录不存在，已跳过: {}", dirPath);
-                            com.yungotec.LogManager.getInstance().warning("跳过: {} (原因: 目录不存在)", dirPath);
-                            if (progressCallback != null) {
-                                progressCallback.onFileSkipped(dirPath, "目录不存在");
-                                progressCallback.onTaskCompleted("清空目录: " + dirPath, true);
-                            }
-                            taskConnectionManager.disconnect();
-                            completedTasks.incrementAndGet();  // 确保更新完成计数
-                            return;
-                        }
-                        // 切换回原目录
-                        ftpClient.changeWorkingDirectory(currentDir);
-                    } catch (IOException e) {
-                        logger.warn("检查目录存在性失败: {}", e.getMessage());
-                    }
-                }
-                
-                // 根据keepStructure参数决定是否保留目录结构
-                boolean success = deleter.clearDirectory(dirPath, keepStructure);
-                
-                taskConnectionManager.disconnect();
-                
-                if (progressCallback != null) {
-                    progressCallback.onTaskCompleted("清空目录: " + dirPath, success);
-                }
-                
-            } catch (Exception e) {
-                logger.error("清空目录任务失败: {}", dirPath, e);
-                if (progressCallback != null) {
-                    String errorMsg = e.getMessage();
-                    if (errorMsg != null && errorMsg.contains("无法连接FTP服务器")) {
-                        errorMsg = "FTP连接失败，请检查网络连接";
-                    }
-                    progressCallback.onError("清空目录: " + dirPath, errorMsg);
-                    progressCallback.onTaskCompleted("清空目录: " + dirPath, false);
-                }
-            } finally {
                 completedTasks.incrementAndGet();
+                if (callback != null) {
+                    callback.onTaskCompleted(task.name, success);
+                    callback.onProgressUpdate(completedTasks.get(), totalTasks.get(),
+                            deleter.getDeletedFilesCount(), deleter.getDeletedDirsCount());
+                }
+                if (deleter.hasConnectionFailure()) {
+                    connectionFailed = true;
+                    if (callback != null) { callback.onConnectionLost(); }
+                    break;
+                }
             }
-        }
-    }
-    
-    /**
-     * 删除log文件任务
-     */
-    private class DeleteLogFilesTask implements Runnable {
-        @Override
-        public void run() {
-            if (progressCallback != null) {
-                progressCallback.onTaskStarted("删除log文件: " + LOG_FILES_DIRECTORY);
-            }
-            
+        } catch (Exception e) {
+            failures.put("删除批次", errorMessage(e));
+            logger.error("执行删除批次失败", e);
+            if (callback != null) { callback.onError("删除批次", errorMessage(e)); }
+        } finally {
             try {
-                // 检查是否已经连接失败
-                if (connectionFailed.get()) {
-                    return;
-                }
-                
-                // 为每个任务创建独立的FTP连接
-                FtpConnectionManager taskConnectionManager = new FtpConnectionManager();
-                // 设置连接参数（从配置中获取）
-                taskConnectionManager.updateConfig(
-                    config.ftpConnection.host,
-                    config.ftpConnection.port,
-                    config.ftpConnection.username,
-                    config.ftpConnection.password,
-                    config.ftpConnection.connectTimeout * 1000,  // 秒转毫秒
-                    config.ftpConnection.dataTimeout * 1000,     // 秒转毫秒
-                    config.ftpConnection.retryAttempts,
-                    config.ftpConnection.retryDelay * 1000       // 秒转毫秒
-                );
-                
-                if (!taskConnectionManager.connect()) {
-                    // 连接失败，立即停止所有任务
-                    handleConnectionFailure();
-                    return;
-                }
-                
-                FtpFileDeleter deleter = new FtpFileDeleter(taskConnectionManager.getFtpClient());
-                deleter.setProgressCallback(new FtpFileDeleter.DeletionProgressCallback() {
-                    @Override
-                    public void onFileDeleted(String filePath) {
-                        if (progressCallback != null) {
-                            progressCallback.onFileDeleted(filePath);
-                        }
-                    }
-                    
-                    @Override
-                    public void onDirectoryDeleted(String dirPath) {
-                        if (progressCallback != null) {
-                            progressCallback.onDirectoryDeleted(dirPath);
-                        }
-                    }
-                    
-                    @Override
-                    public void onError(String path, String error) {
-                        if (progressCallback != null) {
-                            progressCallback.onError("删除log文件: " + LOG_FILES_DIRECTORY, error);
-                        }
-                    }
-                    
-                    @Override
-                    public void onProgressUpdate(long filesDeleted, long dirsDeleted) {
-                        if (progressCallback != null) {
-                            progressCallback.onProgressUpdate(
-                                completedTasks.get(), 
-                                totalTasks.get(), 
-                                filesDeleted, 
-                                dirsDeleted
-                            );
-                        }
-                    }
-                });
-                
-                boolean success = deleter.deleteLogFiles(LOG_FILES_DIRECTORY);
-                
-                taskConnectionManager.disconnect();
-                
-                if (progressCallback != null) {
-                    progressCallback.onTaskCompleted("删除log文件: " + LOG_FILES_DIRECTORY, success);
-                }
-                
+                connectionManager.disconnect();
             } catch (Exception e) {
-                logger.error("删除log文件任务失败: {}", LOG_FILES_DIRECTORY, e);
-                if (progressCallback != null) {
-                    String errorMsg = e.getMessage();
-                    if (errorMsg != null && errorMsg.contains("无法连接FTP服务器")) {
-                        errorMsg = "FTP连接失败，请检查网络连接";
-                    }
-                    progressCallback.onError("删除log文件: " + LOG_FILES_DIRECTORY, errorMsg);
-                    progressCallback.onTaskCompleted("删除log文件: " + LOG_FILES_DIRECTORY, false);
+                failures.put("断开FTP连接", errorMessage(e));
+                logger.warn("释放FTP连接失败", e);
+            }
+            long filesDeleted = 0;
+            long dirsDeleted = 0;
+            if (deleter != null) {
+                filesDeleted = deleter.getDeletedFilesCount();
+                dirsDeleted = deleter.getDeletedDirsCount();
+                failures.putAll(deleter.getFailures());
+                connectionFailed |= deleter.hasConnectionFailure();
+            }
+            if (connectionFailed || shouldStop()) {
+                // DELE 已确认也可能随后重新生成；中断批次不能声称已完成最终核验。
+                unfinishedTargets.addAll(unverifiedTargets);
+            }
+            String unfinishedReason = shouldStop() ? "删除已取消，目标未完成最终核验"
+                    : connectionFailed ? "FTP通信失败，目标未完成最终核验" : "目标未完成最终核验";
+            for (String path : unfinishedTargets) {
+                if (failures.putIfAbsent(path, unfinishedReason) == null) {
+                    logger.error("未完成: {}: {}", path, unfinishedReason);
+                    if (callback != null) { callback.onError(path, unfinishedReason); }
                 }
-            } finally {
-                completedTasks.incrementAndGet();
+            }
+            BatchResult result = new BatchResult(totalTasks.get(), completedTasks.get(), failedTasks,
+                    filesDeleted, dirsDeleted, failures, connectionFailed, shouldStop());
+            synchronized (lock) {
+                lastResult = result;
+                activeDeleter = null;
+                workerThread = null;
+                isRunning.set(false);
+            }
+            if (callback != null) {
+                callback.onProgressUpdate(result.getCompletedTasks(), result.getTotalTasks(), filesDeleted, dirsDeleted);
+                callback.onBatchCompleted(result);
             }
         }
     }
-    
-    /**
-     * 删除指定文件任务
-     */
-    private class DeleteSpecificFilesTask implements Runnable {
-        private final List<String> filePaths;
-        
-        public DeleteSpecificFilesTask(List<String> filePaths) {
-            this.filePaths = filePaths;
+
+    private void installDeletionCallback(FtpFileDeleter deleter, ProgressCallback callback,
+                                         Set<String> unfinishedTargets) {
+        deleter.setProgressCallback(new FtpFileDeleter.DeletionProgressCallback() {
+            @Override
+            public void onFileDeleted(String path) {
+                unfinishedTargets.remove(targetPath(path));
+                if (callback != null) { callback.onFileDeleted(path); }
+            }
+            @Override
+            public void onDirectoryDeleted(String path) {
+                unfinishedTargets.remove(targetPath(path));
+                if (callback != null) { callback.onDirectoryDeleted(path); }
+            }
+            @Override
+            public void onFileSkipped(String path, String reason) {
+                unfinishedTargets.remove(targetPath(path));
+                if (callback != null) { callback.onFileSkipped(path, reason); }
+            }
+            @Override
+            public void onError(String path, String error) {
+                if (callback != null) { callback.onError(path, error); }
+            }
+            @Override
+            public void onProgressUpdate(long files, long dirs) {
+                if (callback != null) {
+                    callback.onProgressUpdate(completedTasks.get(), totalTasks.get(), files, dirs);
+                }
+            }
+        });
+    }
+
+    private static Set<String> configuredTargets(ConfigManager.AppConfig batchConfig) {
+        Set<String> paths = new LinkedHashSet<>();
+        for (ConfigManager.AppConfig.DirectoryConfig dir : batchConfig.deletionTargets.clearDirectories) {
+            paths.add(targetPath(dir.path));
         }
-        
-        @Override
-        public void run() {
-            if (progressCallback != null) {
-                progressCallback.onTaskStarted("删除指定文件 (" + filePaths.size() + "个)");
-            }
-            
-            try {
-                // 检查是否已经连接失败
-                if (connectionFailed.get()) {
-                    return;
-                }
-                
-                // 为每个任务创建独立的FTP连接
-                FtpConnectionManager taskConnectionManager = new FtpConnectionManager();
-                // 设置连接参数（从配置中获取）
-                taskConnectionManager.updateConfig(
-                    config.ftpConnection.host,
-                    config.ftpConnection.port,
-                    config.ftpConnection.username,
-                    config.ftpConnection.password,
-                    config.ftpConnection.connectTimeout * 1000,  // 秒转毫秒
-                    config.ftpConnection.dataTimeout * 1000,     // 秒转毫秒
-                    config.ftpConnection.retryAttempts,
-                    config.ftpConnection.retryDelay * 1000       // 秒转毫秒
-                );
-                
-                if (!taskConnectionManager.connect()) {
-                    // 连接失败，立即停止所有任务
-                    handleConnectionFailure();
-                    return;
-                }
-                
-                FtpFileDeleter deleter = new FtpFileDeleter(taskConnectionManager.getFtpClient());
-                deleter.setProgressCallback(new FtpFileDeleter.DeletionProgressCallback() {
-                    @Override
-                    public void onFileDeleted(String filePath) {
-                        if (progressCallback != null) {
-                            progressCallback.onFileDeleted(filePath);
-                        }
-                    }
-                    
-                    @Override
-                    public void onDirectoryDeleted(String dirPath) {
-                        if (progressCallback != null) {
-                            progressCallback.onDirectoryDeleted(dirPath);
-                        }
-                    }
-                    
-                    @Override
-                    public void onError(String path, String error) {
-                        if (progressCallback != null) {
-                            progressCallback.onError("删除指定文件", error);
-                        }
-                    }
-                    
-                    @Override
-                    public void onProgressUpdate(long filesDeleted, long dirsDeleted) {
-                        if (progressCallback != null) {
-                            progressCallback.onProgressUpdate(
-                                completedTasks.get(), 
-                                totalTasks.get(), 
-                                filesDeleted, 
-                                dirsDeleted
-                            );
-                        }
-                    }
-                });
-                
-                // 删除每个指定的文件
-                FTPClient ftpClient = taskConnectionManager.getFtpClient();
-                boolean allSuccess = true;
-                
-                // 输出当前工作目录用于诊断
-                String initialDir = ftpClient.printWorkingDirectory();
-                logger.info("初始FTP工作目录: {}", initialDir);
-                
-                for (String filePath : filePaths) {
-                    try {
-                        logger.info("尝试删除文件: {}", filePath);
-                        
-                        // 获取文件所在的目录
-                        String directory = filePath.substring(0, filePath.lastIndexOf('/'));
-                        String fileName = filePath.substring(filePath.lastIndexOf('/') + 1);
-                        
-                        // 尝试切换到文件所在目录
-                        boolean dirChanged = ftpClient.changeWorkingDirectory(directory);
-                        if (dirChanged) {
-                            logger.debug("已切换到目录: {}", directory);
-                            
-                            // 如果启用了skipNonExistent，先检查文件是否存在
-                            if (config.deletionTargets.skipNonExistent) {
-                                try {
-                                    FTPFile[] files = ftpClient.listFiles();
-                                    boolean fileExists = false;
-                                    for (FTPFile file : files) {
-                                        if (file.getName().equals(fileName)) {
-                                            fileExists = true;
-                                            break;
-                                        }
-                                    }
-                                    
-                                    if (!fileExists) {
-                                        logger.info("文件不存在，已跳过: {}", filePath);
-                                        com.yungotec.LogManager.getInstance().warning("跳过: {} (原因: 文件不存在)", filePath);
-                                        if (progressCallback != null) {
-                                            progressCallback.onFileSkipped(filePath, "文件不存在");
-                                        }
-                                        // 切换回初始目录
-                                        ftpClient.changeWorkingDirectory(initialDir);
-                                        continue;
-                                    }
-                                } catch (IOException e) {
-                                    logger.warn("检查文件存在性失败: {}", e.getMessage());
-                                }
-                            }
-                            
-                            // 使用相对路径删除文件
-                            boolean success = ftpClient.deleteFile(fileName);
-                            
-                            // 立即获取删除操作的响应信息（在切换目录之前）
-                            String replyString = ftpClient.getReplyString();
-                            int replyCode = ftpClient.getReplyCode();
-                            
-                            // 切换回初始目录
-                            ftpClient.changeWorkingDirectory(initialDir);
-                            
-                            if (success) {
-                                logger.info("删除文件成功: {}", filePath);
-                                if (progressCallback != null) {
-                                    progressCallback.onFileDeleted(filePath);
-                                }
-                            } else {
-                                allSuccess = false;
-                                String errorDetail = String.format("删除文件失败: %s, FTP响应码: %d, 响应信息: %s", 
-                                    filePath, replyCode, replyString.trim());
-                                logger.error(errorDetail);
-                                if (progressCallback != null) {
-                                    progressCallback.onError(filePath, errorDetail);
-                                }
-                            }
-                        } else {
-                            // 如果无法切换目录
-                            logger.info("无法切换到目录: {}，文件可能不存在", directory);
-                            
-                            // 如果启用了skipNonExistent，跳过
-                            if (config.deletionTargets.skipNonExistent) {
-                                com.yungotec.LogManager.getInstance().warning("跳过: {} (原因: 父目录不存在)", filePath);
-                                if (progressCallback != null) {
-                                    progressCallback.onFileSkipped(filePath, "父目录不存在");
-                                }
-                                continue;
-                            }
-                            
-                            // 否则尝试直接删除
-                            boolean success = ftpClient.deleteFile(filePath);
-                            if (success) {
-                                logger.info("删除文件成功: {}", filePath);
-                                if (progressCallback != null) {
-                                    progressCallback.onFileDeleted(filePath);
-                                }
-                            } else {
-                                allSuccess = false;
-                                // 获取FTP服务器返回的详细信息
-                                String replyString = ftpClient.getReplyString();
-                                int replyCode = ftpClient.getReplyCode();
-                                
-                                String errorDetail = String.format("删除文件失败: %s, FTP响应码: %d, 响应信息: %s", 
-                                    filePath, replyCode, replyString.trim());
-                                logger.error(errorDetail);
-                                
-                                // 推送详细错误信息到UI
-                                if (progressCallback != null) {
-                                    progressCallback.onError(filePath, errorDetail);
-                                }
-                            }
-                        }
-                    } catch (Exception e) {
-                        allSuccess = false;
-                        String errorMsg = String.format("删除文件异常: %s, 错误: %s", filePath, e.getMessage());
-                        logger.error(errorMsg, e);
-                        if (progressCallback != null) {
-                            progressCallback.onError(filePath, errorMsg);
-                        }
-                    }
-                }
-                
-                taskConnectionManager.disconnect();
-                
-                if (progressCallback != null) {
-                    progressCallback.onTaskCompleted("删除指定文件", allSuccess);
-                }
-                
-            } catch (Exception e) {
-                logger.error("删除指定文件任务失败", e);
-                if (progressCallback != null) {
-                    progressCallback.onError("删除指定文件", e.getMessage());
-                }
-            } finally {
-                completedTasks.incrementAndGet();
-            }
+        for (String path : batchConfig.deletionTargets.deleteFiles) { paths.add(targetPath(path)); }
+        return paths;
+    }
+
+    private static String targetPath(String path) {
+        String result = path.startsWith("/") ? path : "/" + path;
+        while (result.length() > 1 && result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
+    }
+
+    private boolean shouldStop() {
+        return shutdownRequested.get() || Thread.currentThread().isInterrupted();
+    }
+
+    private static String errorMessage(Exception e) {
+        return e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+    }
+
+    public boolean isRunning() { return isRunning.get(); }
+    public BatchResult getLastResult() { return lastResult; }
+    public int getProgress() {
+        int total = totalTasks.get();
+        return total == 0 ? 0 : completedTasks.get() * 100 / total;
+    }
+
+    /** 非阻塞地请求停止；连接由工作线程在 finally 中释放。 */
+    public void shutdown() {
+        synchronized (lock) {
+            shutdownRequested.set(true);
+            FtpFileDeleter deleter = activeDeleter;
+            if (deleter != null) { deleter.stop(); }
+            Thread worker = workerThread;
+            if (worker != null) { worker.interrupt(); }
+            executorService.shutdown();
         }
     }
-    
-    /**
-     * 任务监控线程
-     */
-    private class TaskMonitor implements Runnable {
-        @Override
-        public void run() {
-            try {
-                // 等待所有任务完成
-                for (Future<?> task : runningTasks) {
-                    try {
-                        task.get();
-                    } catch (CancellationException e) {
-                        logger.info("任务被取消");
-                    } catch (ExecutionException e) {
-                        logger.error("任务执行异常", e.getCause());
-                    }
-                }
-                
-                // 检查是否连接失败
-                if (connectionFailed.get()) {
-                    logger.info("检测到连接失败，任务监控结束");
-                    return;
-                }
-                
-                // 检查是否所有任务都已完成
-                if (completedTasks.get() >= totalTasks.get()) {
-                    synchronized (lock) {
-                        isRunning.set(false);
-                        if (progressCallback != null) {
-                            progressCallback.onAllTasksCompleted();
-                        }
-                    }
-                }
-                
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                logger.info("任务监控被中断");
-            }
+
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        return executorService.awaitTermination(timeout, unit);
+    }
+
+    private static final class DeletionTask {
+        private final String name;
+        private final List<String> targets;
+        private final BooleanSupplier action;
+        private DeletionTask(String name, List<String> targets, BooleanSupplier action) {
+            this.name = name;
+            this.targets = targets;
+            this.action = action;
         }
     }
 }

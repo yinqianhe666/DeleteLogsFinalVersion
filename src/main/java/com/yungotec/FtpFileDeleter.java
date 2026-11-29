@@ -1,379 +1,395 @@
 package com.yungotec;
 
+import org.apache.commons.net.MalformedServerReplyException;
 import org.apache.commons.net.ftp.FTPClient;
 import org.apache.commons.net.ftp.FTPFile;
+import org.apache.commons.net.ftp.FTPListParseEngine;
+import org.apache.commons.net.ftp.FTPReply;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
+import java.io.InterruptedIOException;
+import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * FTP文件删除器
- * 负责递归删除FTP服务器上的文件和目录
- */
+/** A single worker owns this deleter and its control session for the whole batch. */
 public class FtpFileDeleter {
     private static final Logger logger = LogManager.getLogger(FtpFileDeleter.class);
-    
-    private FTPClient ftpClient;
-    private AtomicBoolean isStopped;
-    private AtomicLong deletedFilesCount;
-    private AtomicLong deletedDirsCount;
-    private DeletionProgressCallback progressCallback;
-    
+    private final FtpConnectionManager manager;
+    private final FTPClient originalClient;
+    private final boolean skipNonExistent;
+    private final AtomicBoolean stopped = new AtomicBoolean();
+    private final AtomicLong deletedFiles = new AtomicLong();
+    private final AtomicLong deletedDirs = new AtomicLong();
+    private final Set<String> confirmedFiles = new LinkedHashSet<>();
+    private final Set<String> confirmedDirs = new LinkedHashSet<>();
+    private final Set<String> countedFiles = new LinkedHashSet<>();
+    private final Set<String> countedDirs = new LinkedHashSet<>();
+    private final Map<String, String> failures = Collections.synchronizedMap(new LinkedHashMap<>());
+    private volatile boolean connectionFailure;
+    private DeletionProgressCallback callback;
+
     public interface DeletionProgressCallback {
         void onFileDeleted(String filePath);
         void onDirectoryDeleted(String dirPath);
         void onError(String path, String error);
         void onProgressUpdate(long filesDeleted, long dirsDeleted);
+        default void onFileSkipped(String path, String reason) { }
     }
-    
+
+    public FtpFileDeleter(FtpConnectionManager manager, boolean skipNonExistent) {
+        this.manager = manager;
+        this.originalClient = null;
+        this.skipNonExistent = skipNonExistent;
+    }
+
     public FtpFileDeleter(FTPClient ftpClient) {
-        this.ftpClient = ftpClient;
-        this.isStopped = new AtomicBoolean(false);
-        this.deletedFilesCount = new AtomicLong(0);
-        this.deletedDirsCount = new AtomicLong(0);
+        this.manager = null;
+        this.originalClient = ftpClient;
+        this.skipNonExistent = true;
     }
-    
-    /**
-     * 设置进度回调
-     * @param callback 进度回调接口
-     */
-    public void setProgressCallback(DeletionProgressCallback callback) {
-        this.progressCallback = callback;
-    }
-    
-    /**
-     * 停止删除操作
-     */
-    public void stop() {
-        isStopped.set(true);
-        logger.info("收到停止删除信号");
-    }
-    
-    /**
-     * 重置停止状态
-     */
+
+    public void setProgressCallback(DeletionProgressCallback callback) { this.callback = callback; }
+    public void stop() { stopped.set(true); }
     public void reset() {
-        isStopped.set(false);
-        deletedFilesCount.set(0);
-        deletedDirsCount.set(0);
+        stopped.set(false);
+        deletedFiles.set(0);
+        deletedDirs.set(0);
+        confirmedFiles.clear();
+        confirmedDirs.clear();
+        countedFiles.clear();
+        countedDirs.clear();
+        failures.clear();
+        connectionFailure = false;
     }
-    
-    /**
-     * 处理目录删除操作
-     * @param dirPath 目录路径
-     * @param keepStructure 是否保留目录结构
-     *                      true = 只删除文件，保留所有目录结构
-     *                      false = 删除所有内容并删除目录本身
-     * @return 是否成功
-     */
+
+    /** true keeps all directories; false removes children and the target itself. */
     public boolean clearDirectory(String dirPath, boolean keepStructure) {
-        if (isStopped.get()) {
-            return false;
-        }
-        
-        logger.info("开始清空目录: {}, 保留结构: {}", dirPath, keepStructure);
-        
+        String root = absolute(dirPath);
+        logger.info("开始清空目录: {}, 保留结构: {}", root, keepStructure);
         try {
-            // 保存当前工作目录
-            String currentDir = ftpClient.printWorkingDirectory();
-            
-            // 确保使用绝对路径
-            String absolutePath = dirPath.startsWith("/") ? dirPath : "/" + dirPath;
-            if (!ftpClient.changeWorkingDirectory(absolutePath)) {
-                logger.warn("无法进入目录: {} (回复代码: {}, 回复信息: {})", 
-                           absolutePath, ftpClient.getReplyCode(), ftpClient.getReplyString());
-                return true; // 目录不存在或无法访问，跳过
+            for (int pass = 0; pass < attempts(); pass++) {
+                Snapshot snapshot = scan(root, true, false);
+                if (snapshot.missing) {
+                    if (confirmedDirs.contains(root) || skipNonExistent) { return !hasFailureUnder(root); }
+                    return fail(root, "目标目录不存在");
+                }
+                deleteSnapshot(snapshot, !keepStructure);
+                if (connectionFailure) { return false; }
+                Snapshot remaining = scan(root, true, false);
+                if (remaining.missing || (keepStructure && remaining.files.isEmpty())) {
+                    return !hasFailureUnder(root);
+                }
+                if (pass + 1 == attempts()) { recordResidual(remaining, !keepStructure); return false; }
+                allowObservedResidual(snapshotPaths(remaining));
+                supplementalPause(root, pass + 1);
             }
-            
-            // 获取目录内容
-            FTPFile[] files = ftpClient.listFiles();
-            if (files == null || files.length == 0) {
-                logger.info("目录为空: {}", dirPath);
-                // 返回原始目录
-                ftpClient.changeWorkingDirectory(currentDir);
-                
-                // 如果不保留目录结构，即使目录为空也要删除它
-                if (!keepStructure) {
-                    try {
-                        boolean dirDeleted = ftpClient.removeDirectory(absolutePath);
-                        if (dirDeleted) {
-                            logger.info("删除空目录成功: {}", dirPath);
-                            deletedDirsCount.incrementAndGet();
-                            if (progressCallback != null) {
-                                progressCallback.onDirectoryDeleted(dirPath);
-                            }
-                        } else {
-                            logger.warn("删除空目录失败: {}, FTP响应: {}", 
-                                       dirPath, ftpClient.getReplyString());
-                        }
-                    } catch (IOException e) {
-                        logger.error("删除空目录时出错: {}", dirPath, e);
-                    }
-                }
-                return true;
-            }
-            
-            // 根据keepStructure决定是否删除子目录
-            for (FTPFile file : files) {
-                if (isStopped.get()) {
-                    logger.info("删除操作被停止");
-                    return false;
-                }
-                
-                String fileName = file.getName();
-                if (".".equals(fileName) || "..".equals(fileName)) {
-                    continue;
-                }
-                
-                String fullPath = dirPath + "/" + fileName;
-                
-                if (file.isDirectory()) {
-                    if (keepStructure) {
-                        // 保留目录结构，递归清空子目录内容
-                        clearDirectory(fullPath, keepStructure);
-                    } else {
-                        // 不保留结构，递归删除整个子目录
-                        if (deleteDirectoryRecursive(fullPath)) {
-                            deletedDirsCount.incrementAndGet();
-                            if (progressCallback != null) {
-                                progressCallback.onDirectoryDeleted(fullPath);
-                            }
-                        }
-                    }
-                } else {
-                    // 删除文件（无论是否保留结构都要删除文件）
-                    if (deleteFile(fullPath)) {
-                        deletedFilesCount.incrementAndGet();
-                        if (progressCallback != null) {
-                            progressCallback.onFileDeleted(fullPath);
-                        }
-                    }
-                }
-                
-                // 更新进度
-                if (progressCallback != null) {
-                    progressCallback.onProgressUpdate(deletedFilesCount.get(), deletedDirsCount.get());
-                }
-            }
-            
-            // 返回原始工作目录
-            ftpClient.changeWorkingDirectory(currentDir);
-            
-            // 如果不保留目录结构，删除目录本身
-            if (!keepStructure) {
-                try {
-                    boolean dirDeleted = ftpClient.removeDirectory(absolutePath);
-                    if (dirDeleted) {
-                        logger.info("删除目录本身成功: {}", dirPath);
-                        deletedDirsCount.incrementAndGet();
-                        if (progressCallback != null) {
-                            progressCallback.onDirectoryDeleted(dirPath);
-                        }
-                    } else {
-                        logger.warn("删除目录本身失败: {}, FTP响应: {}", 
-                                   dirPath, ftpClient.getReplyString());
-                    }
-                } catch (IOException e) {
-                    logger.error("删除目录本身时出错: {}", dirPath, e);
-                }
-            }
-            
-            logger.info("目录处理完成: {} (删除了{}个文件，{}个目录，保留结构: {})", 
-                       dirPath, deletedFilesCount.get(), deletedDirsCount.get(), keepStructure);
-            return true;
-            
-        } catch (IOException e) {
-            logger.error("清空目录失败: {}", dirPath, e);
-            if (progressCallback != null) {
-                progressCallback.onError(dirPath, e.getMessage());
-            }
-            return false;
-        }
+        } catch (IOException e) { return fail(root, e.getMessage()); }
+        return false;
     }
-    
-    /**
-     * 删除指定目录下的log开头文件
-     * @param dirPath 目录路径
-     * @return 是否成功
-     */
+
+    /** Retains the existing nonrecursive, case-insensitive log-prefix rule. */
     public boolean deleteLogFiles(String dirPath) {
-        if (isStopped.get()) {
-            return false;
-        }
-        
-        logger.info("开始删除log开头文件: {}", dirPath);
-        
+        String root = absolute(dirPath);
         try {
-            // 确保使用绝对路径
-            String absolutePath = dirPath.startsWith("/") ? dirPath : "/" + dirPath;
-            if (!ftpClient.changeWorkingDirectory(absolutePath)) {
-                logger.warn("无法进入目录: {} (回复代码: {}, 回复信息: {})", 
-                           absolutePath, ftpClient.getReplyCode(), ftpClient.getReplyString());
-                return true; // 目录不存在或无法访问，跳过
+            for (int pass = 0; pass < attempts(); pass++) {
+                Snapshot snapshot = scan(root, false, true);
+                if (snapshot.missing) { return skipNonExistent || fail(root, "目标目录不存在"); }
+                deleteSnapshot(snapshot, false);
+                if (connectionFailure) { return false; }
+                Snapshot remaining = scan(root, false, true);
+                if (remaining.missing || remaining.files.isEmpty()) { return !hasFailureUnder(root); }
+                if (pass + 1 == attempts()) { recordResidual(remaining, false); return false; }
+                allowObservedResidual(snapshotPaths(remaining));
+                supplementalPause(root, pass + 1);
             }
-            
-            // 获取目录内容
-            FTPFile[] files = ftpClient.listFiles();
-            if (files == null || files.length == 0) {
-                logger.info("目录为空: {}", dirPath);
-                return true;
-            }
-            
-            // 删除log开头的文件
-            for (FTPFile file : files) {
-                if (isStopped.get()) {
-                    logger.info("删除操作被停止");
-                    return false;
+        } catch (IOException e) { return fail(root, e.getMessage()); }
+        return false;
+    }
+
+    /** Group exact configured names by parent; do not expand FTP wildcard patterns. */
+    public boolean deleteSpecifiedFiles(List<String> filePaths) {
+        Map<String, Set<String>> groups = new LinkedHashMap<>();
+        for (String path : filePaths) {
+            String fullPath = absolute(path);
+            groups.computeIfAbsent(parent(fullPath), ignored -> new LinkedHashSet<>()).add(fullPath);
+        }
+        boolean success = true;
+        for (Map.Entry<String, Set<String>> group : groups.entrySet()) {
+            try {
+                Set<String> present = names(listDirectory(group.getKey()));
+                Set<String> pending = new LinkedHashSet<>();
+                for (String path : group.getValue()) {
+                    if (confirmedFiles.contains(path)) { continue; }
+                    if (present.contains(name(path))) { pending.add(path); }
+                    else if (skipNonExistent) { skipped(path); }
+                    else { success = fail(path, "指定文件不存在"); }
                 }
-                
-                String fileName = file.getName();
-                if (".".equals(fileName) || "..".equals(fileName)) {
-                    continue;
-                }
-                
-                // 只删除文件，不删除目录
-                if (file.isFile() && fileName.toLowerCase().startsWith("log")) {
-                    String fullPath = dirPath + "/" + fileName;
-                    if (deleteFile(fullPath)) {
-                        deletedFilesCount.incrementAndGet();
-                        if (progressCallback != null) {
-                            progressCallback.onFileDeleted(fullPath);
+                for (int pass = 0; pass < attempts(); pass++) {
+                    for (String path : pending) {
+                        checkStopped();
+                        if (!failures.containsKey(path) && !confirmedFiles.contains(path)) {
+                            success = deleteEntry(path, false) && success;
                         }
+                        if (connectionFailure) { return false; }
                     }
-                }
-                
-                // 更新进度
-                if (progressCallback != null) {
-                    progressCallback.onProgressUpdate(deletedFilesCount.get(), deletedDirsCount.get());
-                }
-            }
-            
-            logger.info("log文件删除完成: {} (删除了{}个文件)", dirPath, deletedFilesCount.get());
-            return true;
-            
-        } catch (IOException e) {
-            logger.error("删除log文件失败: {}", dirPath, e);
-            if (progressCallback != null) {
-                progressCallback.onError(dirPath, e.getMessage());
-            }
-            return false;
-        }
-    }
-    
-    /**
-     * 递归删除目录及其所有内容
-     * @param dirPath 目录路径
-     * @return 是否成功
-     */
-    private boolean deleteDirectoryRecursive(String dirPath) {
-        if (isStopped.get()) {
-            return false;
-        }
-        
-        try {
-            // 进入目录
-            if (!ftpClient.changeWorkingDirectory(dirPath)) {
-                logger.warn("无法进入目录: {}", dirPath);
-                return false;
-            }
-            
-            // 获取目录内容
-            FTPFile[] files = ftpClient.listFiles();
-            if (files != null) {
-                for (FTPFile file : files) {
-                    if (isStopped.get()) {
-                        return false;
+                    Set<String> remaining = names(listDirectory(group.getKey()));
+                    pending.clear();
+                    for (String path : group.getValue()) {
+                        if (remaining.contains(name(path))) { pending.add(path); }
                     }
-                    
-                    String fileName = file.getName();
-                    if (".".equals(fileName) || "..".equals(fileName)) {
-                        continue;
-                    }
-                    
-                    String fullPath = dirPath + "/" + fileName;
-                    
-                    if (file.isDirectory()) {
-                        // 递归删除子目录
-                        deleteDirectoryRecursive(fullPath);
+                    if (pending.isEmpty()) { break; }
+                    if (pass + 1 == attempts()) {
+                        for (String path : pending) { fail(path, "结束核验仍有目标文件，已达到有限补充删除上限"); }
+                        success = false;
                     } else {
-                        // 删除文件
-                        deleteFile(fullPath);
+                        allowObservedResidual(pending);
+                        supplementalPause(group.getKey(), pass + 1);
                     }
                 }
-            }
-            
-            // 返回上级目录
-            ftpClient.changeToParentDirectory();
-            
-            // 删除空目录
-            return ftpClient.removeDirectory(dirPath);
-            
-        } catch (IOException e) {
-            logger.error("递归删除目录失败: {}", dirPath, e);
-            return false;
-        }
-    }
-    
-    /**
-     * 删除单个文件
-     * @param filePath 文件路径
-     * @return 是否成功
-     */
-    private boolean deleteFile(String filePath) {
-        try {
-            boolean success = ftpClient.deleteFile(filePath);
-            if (success) {
-                logger.debug("文件删除成功: {}", filePath);
-            } else {
-                // 获取FTP服务器的详细响应
-                String replyString = ftpClient.getReplyString();
-                int replyCode = ftpClient.getReplyCode();
-                logger.warn("文件删除失败: {}, FTP响应码: {}, 响应信息: {}", 
-                    filePath, replyCode, replyString);
-                
-                // 通过回调报告详细错误
-                if (progressCallback != null) {
-                    String errorDetail = String.format("FTP响应码: %d, %s", replyCode, replyString.trim());
-                    progressCallback.onError(filePath, errorDetail);
+            } catch (MissingPathException e) {
+                for (String path : group.getValue()) {
+                    if (confirmedFiles.contains(path)) { continue; }
+                    if (skipNonExistent) { skipped(path); }
+                    else { success = fail(path, "父目录不存在"); }
                 }
+            } catch (IOException e) {
+                for (String path : group.getValue()) {
+                    if (!confirmedFiles.contains(path)) { fail(path, e.getMessage()); }
+                }
+                success = false;
             }
-            return success;
-        } catch (IOException e) {
-            logger.error("删除文件时发生IO错误: {}, 错误: {}", filePath, e.getMessage(), e);
-            if (progressCallback != null) {
-                progressCallback.onError(filePath, "IO错误: " + e.getMessage());
+            if (connectionFailure) { return false; }
+        }
+        return success;
+    }
+
+    private Snapshot scan(String path, boolean recursive, boolean logOnly) throws IOException {
+        Snapshot result = new Snapshot();
+        scanInto(path, recursive, logOnly, result, true);
+        return result;
+    }
+
+    private void scanInto(String path, boolean recursive, boolean logOnly, Snapshot result, boolean root) throws IOException {
+        checkStopped();
+        FTPFile[] entries;
+        try { entries = listDirectory(path); }
+        catch (MissingPathException e) { if (root) { result.missing = true; } return; }
+        result.directories.add(path);
+        for (FTPFile entry : entries) {
+            String entryName = entry.getName();
+            if (".".equals(entryName) || "..".equals(entryName)) { continue; }
+            String child = ("/".equals(path) ? "" : path) + "/" + entryName;
+            if (entry.isDirectory()) {
+                if (recursive) { scanInto(child, true, logOnly, result, false); }
+            } else if (!logOnly || (entry.isFile() && entryName.toLowerCase(Locale.ROOT).startsWith("log"))) {
+                result.files.add(child);
             }
-            return false;
         }
     }
-    
-    /**
-     * 获取删除统计信息
-     * @return 删除统计信息
-     */
-    public String getDeletionStats() {
-        return String.format("已删除 %d 个文件，%d 个目录", 
-                           deletedFilesCount.get(), deletedDirsCount.get());
+
+    private void deleteSnapshot(Snapshot snapshot, boolean removeDirectories) throws IOException {
+        for (String file : snapshot.files) {
+            checkStopped();
+            if (!confirmedFiles.contains(file) && !failures.containsKey(file)) { deleteEntry(file, false); }
+            if (connectionFailure) { return; }
+        }
+        if (removeDirectories) {
+            for (int i = snapshot.directories.size() - 1; i >= 0; i--) {
+                String dir = snapshot.directories.get(i);
+                if (!confirmedDirs.contains(dir) && !hasFailureUnder(dir)) { deleteEntry(dir, true); }
+                if (connectionFailure) { return; }
+            }
+        }
     }
-    
-    /**
-     * 获取已删除文件数量
-     * @return 文件数量
-     */
-    public long getDeletedFilesCount() {
-        return deletedFilesCount.get();
+
+    /** After a lost DELE/RMD acknowledgement, re-list before issuing the mutation again. */
+    private boolean deleteEntry(String path, boolean directory) throws IOException {
+        boolean uncertain = false;
+        for (int attempt = 1; attempt <= attempts(); attempt++) {
+            checkStopped();
+            try {
+                if (uncertain && findEntry(path) == null) { confirmed(path, directory); return true; }
+                boolean deleted;
+                try { deleted = directory ? client().removeDirectory(path) : client().deleteFile(path); }
+                catch (IOException e) { uncertain = true; throw e; }
+                if (deleted) { confirmed(path, directory); return true; }
+                ReplyFailure failure = replyFailure("删除失败");
+                if (failure.code == 550) {
+                    FTPFile existing = findEntry(path);
+                    if (existing == null && skipNonExistent) { skipped(path); return true; }
+                    // A newly generated child may make RMD fail. Defer to the bounded next sweep.
+                    if (directory && existing != null && listDirectory(path).length > 0) { return false; }
+                }
+                throw failure;
+            } catch (IOException e) {
+                try { if (!recover(e, path, attempt)) { return fail(path, e.getMessage()); } }
+                catch (IOException recoveryError) { return fail(path, recoveryError.getMessage()); }
+            }
+        }
+        return false;
     }
-    
-    /**
-     * 获取已删除目录数量
-     * @return 目录数量
-     */
-    public long getDeletedDirsCount() {
-        return deletedDirsCount.get();
+
+    /** Absolute LIST avoids per-file PWD/CWD/NOOP without skipping verification. */
+    private FTPFile[] listDirectory(String path) throws IOException {
+        for (int attempt = 1; attempt <= attempts(); attempt++) {
+            checkStopped();
+            try {
+                FTPListParseEngine engine = client().initiateListParsing(path);
+                if (FTPReply.isPositiveCompletion(client().getReplyCode())) {
+                    List<FTPFile> entries = new ArrayList<>();
+                    while (engine.hasNext()) {
+                        FTPFile[] parsed = engine.getNext(1);
+                        if (parsed.length != 1 || parsed[0] == null || !parsed[0].isValid()
+                                || parsed[0].getName() == null || parsed[0].getName().isEmpty()) {
+                            throw new MalformedServerReplyException("目录列表含无法解析的项目，不能确认目录为空: " + path);
+                        }
+                        entries.add(parsed[0]);
+                    }
+                    return entries.toArray(FTPFile[]::new);
+                }
+                ReplyFailure failure = replyFailure("读取目录失败: " + path);
+                if (failure.code == 550 && !"/".equals(path)) {
+                    // 550 can mean permission denied. Only a successful parent LIST proves absence.
+                    if (!names(listDirectory(parent(path))).contains(name(path))) { throw new MissingPathException(path); }
+                }
+                throw failure;
+            } catch (MissingPathException e) { throw e; }
+            catch (IOException e) { if (!recover(e, path, attempt)) { throw e; } }
+        }
+        throw new IOException("读取目录重试次数已用尽: " + path);
     }
+
+    private FTPFile findEntry(String path) throws IOException {
+        if ("/".equals(path)) { FTPFile root = new FTPFile(); root.setType(FTPFile.DIRECTORY_TYPE); return root; }
+        try {
+            for (FTPFile entry : listDirectory(parent(path))) {
+                if (name(path).equals(entry.getName())) { return entry; }
+            }
+            return null;
+        } catch (MissingPathException e) { return null; }
+    }
+
+    private boolean recover(IOException error, String path, int attempt) throws IOException {
+        if (stopped.get() || Thread.currentThread().isInterrupted()) { throw new InterruptedIOException("删除操作已停止"); }
+        boolean recoverable = error instanceof ReplyFailure ? ((ReplyFailure) error).recoverable()
+            : manager != null && manager.isRecoverable(error);
+        if (!recoverable) {
+            if (error instanceof MalformedServerReplyException) { connectionFailure = true; abort(); }
+            return false;
+        }
+        // Do not send QUIT on, or reuse, a desynchronized control stream.
+        abort();
+        if (attempt >= attempts() || manager == null) { connectionFailure = true; return false; }
+        logger.warn("通信异常，保留任务并重连 ({}/{}): {}: {}", attempt, attempts(), path, error.getMessage());
+        com.yungotec.LogManager.getInstance().warning("通信异常，保留任务并重连 (%d/%d): %s: %s",
+            attempt, attempts(), path, error.getMessage());
+        pause();
+        checkStopped();
+        if (!manager.reconnect()) {
+            connectionFailure = true;
+            throw new IOException("FTP重连失败，未完成任务: " + path + "; " + manager.getLastError(), error);
+        }
+        return true;
+    }
+
+    private FTPClient client() { return manager == null ? originalClient : manager.getFtpClient(); }
+    private int attempts() { return manager == null ? 1 : Math.max(1, manager.getMaxRetryAttempts()); }
+    private void abort() { if (manager != null) { manager.abortConnection(); } }
+    private void pause() throws InterruptedIOException {
+        try { if (manager != null) { Thread.sleep(Math.max(0, manager.getRetryDelay())); } }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new InterruptedIOException("删除操作已停止"); }
+    }
+    private void supplementalPause(String path, int pass) throws IOException {
+        com.yungotec.LogManager.getInstance().warning("核验发现残留，进行有限补充删除 (%d/%d): %s", pass, attempts() - 1, path);
+        pause();
+    }
+    private void checkStopped() throws InterruptedIOException {
+        if (stopped.get() || Thread.currentThread().isInterrupted()) { throw new InterruptedIOException("删除操作已停止"); }
+    }
+    private void confirmed(String path, boolean directory) {
+        Set<String> confirmed = directory ? confirmedDirs : confirmedFiles;
+        confirmed.add(path);
+        // Re-listing may observe a newly generated file at an acknowledged path.
+        // A bounded supplemental pass can remove it, but never count the same path twice.
+        if (!(directory ? countedDirs : countedFiles).add(path)) { return; }
+        if (directory) { deletedDirs.incrementAndGet(); } else { deletedFiles.incrementAndGet(); }
+        logger.info("已确认删除{}: {}", directory ? "目录" : "文件", path);
+        if (callback != null) {
+            if (directory) { callback.onDirectoryDeleted(path); } else { callback.onFileDeleted(path); }
+            callback.onProgressUpdate(deletedFiles.get(), deletedDirs.get());
+        }
+    }
+    private void skipped(String path) {
+        com.yungotec.LogManager.getInstance().warning("跳过: %s (原因: 文件或目录不存在)", path);
+        if (callback != null) { callback.onFileSkipped(path, "文件或目录不存在"); }
+    }
+    private List<String> snapshotPaths(Snapshot snapshot) {
+        List<String> paths = new ArrayList<>(snapshot.files);
+        paths.addAll(snapshot.directories);
+        return paths;
+    }
+    private void allowObservedResidual(Collection<String> observedPaths) {
+        // Only a fresh successful directory listing can authorize a repeated path.
+        confirmedFiles.removeAll(observedPaths);
+        confirmedDirs.removeAll(observedPaths);
+    }
+    private boolean fail(String path, String reason) {
+        String detail = reason == null ? "未知FTP错误" : reason.trim();
+        if (failures.putIfAbsent(path, detail) == null) {
+            logger.error("未完成: {}: {}", path, detail);
+            if (callback != null) { callback.onError(path, detail); }
+        }
+        return false;
+    }
+    private boolean hasFailureUnder(String path) {
+        synchronized (failures) {
+            for (String failed : failures.keySet()) {
+                if (failed.equals(path) || failed.startsWith(path + "/")) { return true; }
+            }
+        }
+        return false;
+    }
+    private void recordResidual(Snapshot remaining, boolean directories) {
+        for (String file : remaining.files) { fail(file, "结束核验仍有目标文件，已达到有限补充删除上限（可能正在持续生成）"); }
+        if (directories) {
+            for (String dir : remaining.directories) { fail(dir, "结束核验目录未删除，已达到有限补充删除上限"); }
+        }
+    }
+    private ReplyFailure replyFailure(String operation) {
+        return new ReplyFailure(client().getReplyCode(), operation + ", FTP响应码: " + client().getReplyCode()
+            + ", " + client().getReplyString().trim());
+    }
+    private static Set<String> names(FTPFile[] entries) {
+        Set<String> result = new LinkedHashSet<>();
+        for (FTPFile entry : entries) { result.add(entry.getName()); }
+        return result;
+    }
+    private static String absolute(String path) {
+        String result = path.startsWith("/") ? path : "/" + path;
+        while (result.length() > 1 && result.endsWith("/")) { result = result.substring(0, result.length() - 1); }
+        return result;
+    }
+    private static String parent(String path) { int slash = path.lastIndexOf('/'); return slash <= 0 ? "/" : path.substring(0, slash); }
+    private static String name(String path) { return path.substring(path.lastIndexOf('/') + 1); }
+    private static final class Snapshot {
+        private boolean missing;
+        private final List<String> files = new ArrayList<>();
+        private final List<String> directories = new ArrayList<>();
+    }
+    private static final class MissingPathException extends IOException {
+        MissingPathException(String path) { super("文件或目录不存在: " + path); }
+    }
+    private static final class ReplyFailure extends IOException {
+        private final int code;
+        ReplyFailure(int code, String message) { super(message); this.code = code; }
+        boolean recoverable() { return code >= 400 && code < 500; }
+    }
+    public Map<String, String> getFailures() { synchronized (failures) { return new LinkedHashMap<>(failures); } }
+    public boolean hasConnectionFailure() { return connectionFailure; }
+    public String getDeletionStats() { return String.format("已删除 %d 个文件，%d 个目录", getDeletedFilesCount(), getDeletedDirsCount()); }
+    public long getDeletedFilesCount() { return deletedFiles.get(); }
+    public long getDeletedDirsCount() { return deletedDirs.get(); }
 }

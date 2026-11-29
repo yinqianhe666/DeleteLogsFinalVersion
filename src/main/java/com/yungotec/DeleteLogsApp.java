@@ -8,6 +8,7 @@ import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeUnit;
 
 /**
  * FTP文件删除应用程序主界面
@@ -28,11 +29,6 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
     private JLabel lblConnectionStatus;
     private JLabel lblStats;
     
-    // 进度跟踪
-    private volatile int totalItemsToProcess = 0;
-    private volatile int currentItemsProcessed = 0;
-    private volatile String currentTask = "";
-    
     // 业务对象
     private FtpConnectionManager connectionManager;
     private DeletionTaskManager taskManager;
@@ -41,6 +37,7 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
     
     // 状态
     private boolean isRunning = false;
+    private boolean closing = false;
     
     public DeleteLogsApp() {
         initializeComponents();
@@ -173,8 +170,6 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
     private void initializeBusinessObjects() {
         connectionManager = new FtpConnectionManager();
         taskManager = new DeletionTaskManager(connectionManager);
-        
-        // 设置任务管理器的进度回调
         taskManager.setProgressCallback(new DeletionTaskManager.ProgressCallback() {
             @Override
             public void onTaskStarted(String taskName) {
@@ -183,147 +178,108 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
                     lblStatus.setText("状态: 执行中 - " + taskName);
                 });
             }
-            
+
             @Override
             public void onTaskCompleted(String taskName, boolean success) {
-                SwingUtilities.invokeLater(() -> {
-                    String status = success ? "完成" : "失败";
-                    Color color = success ? Color.GREEN : Color.RED;
-                    appendLog("任务" + status + ": " + taskName, color);
-                    
-                    // 更新进度条
-                    int progress = taskManager.getProgress();
-                    progressBar.setValue(progress);
-                    progressBar.setString(progress + "%");
-                    lblProgress.setText("进度: " + progress + "%");
-                });
+                SwingUtilities.invokeLater(() -> appendLog(
+                        "任务" + (success ? "完成" : "失败") + ": " + taskName,
+                        success ? Color.GREEN : Color.RED));
             }
-            
+
             @Override
             public void onFileDeleted(String filePath) {
-                SwingUtilities.invokeLater(() -> {
-                    totalFilesDeleted.incrementAndGet();
-                    appendLog("删除文件: " + filePath);
-                    updateStats();
-                });
+                SwingUtilities.invokeLater(() -> appendLog("删除文件: " + filePath));
             }
-            
+
             @Override
             public void onDirectoryDeleted(String dirPath) {
-                SwingUtilities.invokeLater(() -> {
-                    totalDirsDeleted.incrementAndGet();
-                    appendLog("删除目录: " + dirPath);
-                    updateStats();
-                });
+                SwingUtilities.invokeLater(() -> appendLog("删除目录: " + dirPath));
             }
-            
+
             @Override
             public void onError(String taskName, String error) {
-                SwingUtilities.invokeLater(() -> {
-                    appendLog("错误 [" + taskName + "]: " + error, Color.RED);
-                });
+                SwingUtilities.invokeLater(() -> appendLog("错误 [" + taskName + "]: " + error, Color.RED));
             }
-            
+
             @Override
             public void onProgressUpdate(int completed, int total, long filesDeleted, long dirsDeleted) {
                 SwingUtilities.invokeLater(() -> {
-                    int progress = total > 0 ? (completed * 100) / total : 0;
+                    totalFilesDeleted.set(filesDeleted);
+                    totalDirsDeleted.set(dirsDeleted);
+                    updateStats();
+                    int progress = total > 0 ? completed * 100 / total : 0;
                     progressBar.setValue(progress);
                     progressBar.setString(progress + "%");
-                    lblProgress.setText("进度: " + progress + "%");
+                    lblProgress.setText(String.format("进度: %d/%d (%d%%)", completed, total, progress));
                 });
             }
-            
+
             @Override
             public void onAllTasksCompleted() {
-                SwingUtilities.invokeLater(() -> {
-                    isRunning = false;
-                    updateUI();
-                    
-                    // 确保进度条设置为100%
-                    progressBar.setValue(100);
-                    progressBar.setString("100%");
-                    lblProgress.setText("进度: 100%");
-                    
-                    // 检查是否有连接错误
-                    boolean hasConnectionError = false;
-                    try {
-                        // 尝试连接FTP服务器检查连接状态
-                        FtpConnectionManager testConnection = new FtpConnectionManager();
-                        if (!testConnection.connect()) {
-                            hasConnectionError = true;
-                        } else {
-                            testConnection.disconnect();
-                        }
-                    } catch (Exception e) {
-                        hasConnectionError = true;
-                    }
-                    
-                    if (hasConnectionError) {
-                        // 连接失败，显示错误对话框
-                        appendLog("FTP连接失败，请检查网络连接！", Color.RED);
-                        lblStatus.setText("状态: 连接失败");
-                        progressBar.setString("连接失败");
-                        
-                        JOptionPane.showMessageDialog(DeleteLogsApp.this,
-                            "请检查客户端是否连接！\n" +
-                            "FTP服务器连接失败，无法完成删除操作。",
-                            "连接错误",
-                            JOptionPane.ERROR_MESSAGE);
-                        
-                        // 点击确定后重置连接状态为准备
-                        lblConnectionStatus.setText("连接状态: 未连接");
-                    } else {
-                        // 连接正常，显示完成信息
-                        appendLog("所有删除任务已完成！");
-                        lblStatus.setText("状态: 完成");
-                        progressBar.setString("完成");
-                        
-                        // 显示完成对话框
-                        JOptionPane.showMessageDialog(DeleteLogsApp.this,
-                            "删除操作已完成！\n" +
-                            "共删除 " + totalFilesDeleted.get() + " 个文件，" + 
-                            totalDirsDeleted.get() + " 个目录",
-                            "删除完成",
-                            JOptionPane.INFORMATION_MESSAGE);
-                    }
-                });
+                // 使用携带真实结果的 onBatchCompleted，不能将任务结束等同于全部成功。
             }
-            
+
+            @Override
+            public void onBatchCompleted(DeletionTaskManager.BatchResult result) {
+                SwingUtilities.invokeLater(() -> finishDeletion(result));
+            }
+
             @Override
             public void onConnectionLost() {
                 SwingUtilities.invokeLater(() -> {
-                    isRunning = false;
-                    updateUI();
-                    appendLog("FTP连接丢失！", Color.RED);
+                    appendLog("FTP连接失败，未完成的任务已停止。", Color.RED);
                     lblConnectionStatus.setText("连接状态: 断开");
-                    lblStatus.setText("状态: 连接断开");
-                    
-                    // 显示错误对话框
-                    JOptionPane.showMessageDialog(DeleteLogsApp.this,
-                        "FTP连接已断开，请检查网络连接！",
-                        "连接错误",
-                        JOptionPane.ERROR_MESSAGE);
                 });
             }
-            
+
             @Override
             public void onFileSkipped(String path, String reason) {
-                SwingUtilities.invokeLater(() -> {
-                    appendLog("跳过: " + path + " (原因: " + reason + ")", Color.ORANGE);
-                    // 仍然更新进度，跳过的项也算作已处理
-                    currentItemsProcessed++;
-                    updateProgressDisplay();
-                });
+                SwingUtilities.invokeLater(() -> appendLog("跳过: " + path + " (原因: " + reason + ")", Color.ORANGE));
             }
         });
     }
-    
+
+    private void finishDeletion(DeletionTaskManager.BatchResult result) {
+        isRunning = false;
+        if (closing) {
+            return;
+        }
+        updateUI();
+        totalFilesDeleted.set(result.getFilesDeleted());
+        totalDirsDeleted.set(result.getDirsDeleted());
+        updateStats();
+        lblConnectionStatus.setText("连接状态: 未连接");
+        int progress = result.getTotalTasks() > 0
+                ? result.getCompletedTasks() * 100 / result.getTotalTasks() : 0;
+        progressBar.setValue(progress);
+        lblProgress.setText(String.format("进度: %d/%d (%d%%)",
+                result.getCompletedTasks(), result.getTotalTasks(), progress));
+        String stats = "共删除 " + result.getFilesDeleted() + " 个文件，" + result.getDirsDeleted() + " 个目录";
+        if (result.isSuccess()) {
+            appendLog("所有删除任务已完成！");
+            lblStatus.setText("状态: 完成");
+            progressBar.setString("完成");
+            JOptionPane.showMessageDialog(this, "删除操作已完成！\n" + stats,
+                    "删除完成", JOptionPane.INFORMATION_MESSAGE);
+        } else {
+            String status = result.isCancelled() ? "已取消"
+                    : result.isConnectionFailed() ? "连接失败" : "存在失败";
+            lblStatus.setText("状态: " + status);
+            progressBar.setString(status);
+            String details = "失败 " + result.getFailedTasks() + " 个任务，未完成 "
+                    + result.getUncompletedTasks() + " 个任务";
+            appendLog("删除操作未全部完成: " + details, Color.RED);
+            result.getFailures().forEach((path, reason) -> appendLog(path + ": " + reason, Color.RED));
+            JOptionPane.showMessageDialog(this, "删除操作未全部完成！\n" + stats + "\n" + details,
+                    "删除未完成", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
     /**
      * 开始删除操作
      */
     private void startDeletion() {
-        if (isRunning) {
+        if (isRunning || closing) {
             return;
         }
         
@@ -354,7 +310,8 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
         }
         
         // 检查配置是否有效
-        if (config.ftpConnection.host.isEmpty() || config.ftpConnection.port <= 0) {
+        if (config.ftpConnection == null || config.ftpConnection.host == null
+                || config.ftpConnection.host.isEmpty() || config.ftpConnection.port <= 0) {
             JOptionPane.showMessageDialog(this,
                 "FTP连接配置无效！\n请检查配置文件。",
                 "配置错误",
@@ -376,24 +333,12 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
             return;
         }
         
-        // 更新FTP连接参数
-        connectionManager.updateConfig(
-            config.ftpConnection.host,
-            config.ftpConnection.port,
-            config.ftpConnection.username,
-            config.ftpConnection.password,
-            config.ftpConnection.connectTimeout * 1000,  // 秒转毫秒
-            config.ftpConnection.dataTimeout * 1000,     // 秒转毫秒
-            config.ftpConnection.retryAttempts,
-            config.ftpConnection.retryDelay * 1000       // 秒转毫秒
-        );
-        
         // 设置连接进度回调
         connectionManager.setProgressCallback(new FtpConnectionManager.ConnectionProgressCallback() {
             @Override
             public void onConnectionAttempt(int attempt, int maxAttempts) {
                 SwingUtilities.invokeLater(() -> {
-                    appendLog(String.format("正在连接FTP服务器 %s:%d (第%d次尝试，共%d次)...", 
+                    appendLog(String.format("正在连接FTP服务器 %s:%d (第%d次尝试，最多%d次)...",
                         config.ftpConnection.host, config.ftpConnection.port, attempt, maxAttempts));
                 });
             }
@@ -409,52 +354,13 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
             public void onConnectionSuccess() {
                 SwingUtilities.invokeLater(() -> {
                     appendLog("FTP连接成功！", Color.GREEN);
+                    lblConnectionStatus.setText("连接状态: 已连接");
+                    lblStatus.setText("状态: 正在删除...");
                 });
             }
         });
         
-        // 检查FTP连接 - 在后台线程执行
-        if (!connectionManager.isConnected()) {
-            appendLog("开始连接FTP服务器...");
-            lblConnectionStatus.setText("连接状态: 连接中...");
-            
-            // 在后台线程执行连接操作
-            new SwingWorker<Boolean, Void>() {
-                @Override
-                protected Boolean doInBackground() throws Exception {
-                    // 在后台线程中执行连接
-                    return connectionManager.connect();
-                }
-                
-                @Override
-                protected void done() {
-                    try {
-                        boolean connected = get();
-                        if (!connected) {
-                            appendLog("FTP连接失败，已尝试所有重试次数！", Color.RED);
-                            lblConnectionStatus.setText("连接状态: 连接失败");
-                            JOptionPane.showMessageDialog(DeleteLogsApp.this,
-                                "FTP服务器连接失败！\n请检查网络和配置。",
-                                "连接错误",
-                                JOptionPane.ERROR_MESSAGE);
-                            lblConnectionStatus.setText("连接状态: 未连接");
-                            btnStart.setEnabled(true);
-                            btnStart.setText("开始删除");
-                        } else {
-                            // 连接成功，继续执行删除任务
-                            startDeletionTask(config);
-                        }
-                    } catch (Exception e) {
-                        appendLog("连接过程出错: " + e.getMessage(), Color.RED);
-                        btnStart.setEnabled(true);
-                        btnStart.setText("开始删除");
-                    }
-                }
-            }.execute();
-            return;  // 先返回，等待异步连接完成
-        }
-        
-        // 如果已经连接，直接开始删除任务
+        // 连接和整批删除由同一个后台工作线程执行。
         startDeletionTask(config);
     }
     
@@ -489,24 +395,25 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
         // 重置计数器和进度
         totalFilesDeleted.set(0);
         totalDirsDeleted.set(0);
-        currentItemsProcessed = 0;
-        totalItemsToProcess = config.deletionTargets.clearDirectories.size() * 100 +  // 估算每个目录100个项
-                              config.deletionTargets.deleteFiles.size();  // 加上文件数
-        
+        updateStats();
+        int totalTasks = config.deletionTargets.clearDirectories.size()
+                + (config.deletionTargets.deleteFiles.isEmpty() ? 0 : 1);
+
         // 初始化进度条
         progressBar.setValue(0);
         progressBar.setString("0% - 正在初始化...");
-        lblProgress.setText("进度: 0/" + totalItemsToProcess + " (0%)");
+        lblProgress.setText("进度: 0/" + totalTasks + " (0%)");
         lblStatus.setText("状态: 正在启动删除任务...");
         
         // 传递配置给任务管理器并开始删除
         taskManager.setConfig(config);
+        isRunning = true;
+        updateUI();
         if (taskManager.startDeletion()) {
-            isRunning = true;
-            updateUI();
-            lblConnectionStatus.setText("连接状态: 已连接");
-            lblStatus.setText("状态: 正在删除...");
+            lblConnectionStatus.setText("连接状态: 连接中...");
+            lblStatus.setText("状态: 正在连接FTP服务器...");
         } else {
+            isRunning = false;
             appendLog("启动删除任务失败！");
             btnStart.setEnabled(true);
             btnStart.setText("开始删除");
@@ -543,68 +450,19 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
         appendLog(message, level.getColor());
     }
     
+    // 删除统计和进度统一使用任务管理器的批次累计值，避免日志事件重复计数。
     @Override
-    public void onProgress(int current, int total, String taskName) {
-        SwingUtilities.invokeLater(() -> {
-            currentTask = taskName;
-            if (total > 0) {
-                int percentage = (current * 100) / total;
-                progressBar.setValue(percentage);
-                progressBar.setString(String.format("%d%% - %s", percentage, taskName));
-                lblProgress.setText(String.format("进度: %d/%d (%d%%)", current, total, percentage));
-            }
-        });
-    }
-    
+    public void onProgress(int current, int total, String taskName) { }
+
     @Override
-    public void onFileDeleted(String filePath) {
-        SwingUtilities.invokeLater(() -> {
-            currentItemsProcessed++;
-            totalFilesDeleted.incrementAndGet();
-            updateProgressDisplay();
-            updateStats();
-        });
-    }
-    
+    public void onFileDeleted(String filePath) { }
+
     @Override
-    public void onDirectoryDeleted(String dirPath) {
-        SwingUtilities.invokeLater(() -> {
-            currentItemsProcessed++;
-            totalDirsDeleted.incrementAndGet();
-            updateProgressDisplay();
-            updateStats();
-        });
-    }
-    
+    public void onDirectoryDeleted(String dirPath) { }
+
     @Override
-    public void onStatsUpdate(long filesDeleted, long dirsDeleted) {
-        SwingUtilities.invokeLater(() -> {
-            totalFilesDeleted.set(filesDeleted);
-            totalDirsDeleted.set(dirsDeleted);
-            updateStats();
-        });
-    }
-    
-    private void updateProgressDisplay() {
-        if (totalItemsToProcess > 0) {
-            int percentage = Math.min(100, (currentItemsProcessed * 100) / totalItemsToProcess);
-            progressBar.setValue(percentage);
-            
-            // 显示详细进度信息
-            String fileName = currentTask.length() > 40 ? 
-                "..." + currentTask.substring(currentTask.length() - 37) : currentTask;
-            progressBar.setString(String.format("%d%% - %s", percentage, fileName));
-            
-            lblProgress.setText(String.format("进度: %d/%d 项 (%d%%)", 
-                currentItemsProcessed, totalItemsToProcess, percentage));
-            
-            // 动态更新状态
-            if (percentage < 100) {
-                lblStatus.setText(String.format("状态: 正在删除... (%d%%)", percentage));
-            }
-        }
-    }
-    
+    public void onStatsUpdate(long filesDeleted, long dirsDeleted) { }
+
     /**
      * 添加日志信息
      * @param message 日志消息
@@ -682,26 +540,41 @@ public class DeleteLogsApp extends JFrame implements com.yungotec.LogManager.Log
      */
     @Override
     protected void processWindowEvent(java.awt.event.WindowEvent e) {
-        if (e.getID() == java.awt.event.WindowEvent.WINDOW_CLOSING) {
-            if (isRunning) {
-                int result = JOptionPane.showConfirmDialog(this,
-                    "删除操作正在进行中，确定要退出吗？",
-                    "确认退出",
-                    JOptionPane.YES_NO_OPTION,
-                    JOptionPane.WARNING_MESSAGE);
-                
-                if (result == JOptionPane.YES_OPTION) {
-                    taskManager.shutdown();
-                    connectionManager.disconnect();
-                    System.exit(0);
+        if (e.getID() != java.awt.event.WindowEvent.WINDOW_CLOSING) {
+            super.processWindowEvent(e);
+            return;
+        }
+        if (closing) {
+            return;
+        }
+        if (isRunning) {
+            int result = JOptionPane.showConfirmDialog(this,
+                    "删除操作正在进行中，确定要退出吗？", "确认退出",
+                    JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (result != JOptionPane.YES_OPTION) {
+                return;
+            }
+        }
+        closing = true;
+        btnStart.setEnabled(false);
+        btnConfig.setEnabled(false);
+        lblStatus.setText("状态: 正在关闭...");
+        taskManager.shutdown();
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() throws InterruptedException {
+                while (!taskManager.awaitTermination(1, TimeUnit.SECONDS)) {
+                    // FTP 超时后，工作线程在 finally 中断开会话；EDT 保持响应。
                 }
-            } else {
-                taskManager.shutdown();
-                connectionManager.disconnect();
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                logManager.removeListener(DeleteLogsApp.this);
+                dispose();
                 System.exit(0);
             }
-        } else {
-            super.processWindowEvent(e);
-        }
+        }.execute();
     }
 }
